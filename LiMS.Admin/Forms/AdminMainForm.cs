@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using System.ComponentModel.DataAnnotations;
 using LiMS.Admin.Models;
 using LiMS.Admin.Services;
 
@@ -38,7 +39,11 @@ public sealed class AdminMainForm : Form
     private readonly DataGridView _databaseBackupsGrid = CreateGrid();
     private string _bookSearch = "";
     private string _readerSearch = "";
+    private readonly AutoCompleteStringCollection _loanReaderCardSuggestions = new();
     private const int ActivityLogPageSize = 100;
+    private const int HoverCopyButtonWidth = 56;
+    private const int HoverCopyButtonHeight = 24;
+    private const int HoverCopyButtonRightMargin = 8;
     private int _activityLogPage = 1;
     private int _activityLogCount;
     private readonly Label _activityLogPageInfo = new();
@@ -84,6 +89,110 @@ public sealed class AdminMainForm : Form
                 await RunAsync(refresh);
         };
         UpdateNavigation();
+    }
+
+    private static void EnableCopyOnHover(
+        DataGridView grid,
+        string dataPropertyName,
+        string label,
+        Func<IWin32Window, string, string, Task> copyAsync)
+    {
+        var hoveredRow = -1;
+        var hoveredColumn = -1;
+
+        void SetHoveredCell(int rowIndex, int columnIndex)
+        {
+            if (hoveredRow == rowIndex && hoveredColumn == columnIndex)
+                return;
+
+            if (hoveredRow >= 0 && hoveredColumn >= 0
+                && hoveredRow < grid.Rows.Count && hoveredColumn < grid.Columns.Count)
+                grid.InvalidateCell(hoveredColumn, hoveredRow);
+
+            hoveredRow = rowIndex;
+            hoveredColumn = columnIndex;
+
+            if (hoveredRow >= 0 && hoveredColumn >= 0
+                && hoveredRow < grid.Rows.Count && hoveredColumn < grid.Columns.Count)
+                grid.InvalidateCell(hoveredColumn, hoveredRow);
+        }
+
+        Rectangle GetButtonBounds(Rectangle cellBounds)
+        {
+            var height = Math.Min(HoverCopyButtonHeight, Math.Max(0, cellBounds.Height - 4));
+            return new Rectangle(
+                cellBounds.Right - HoverCopyButtonWidth - HoverCopyButtonRightMargin,
+                cellBounds.Top + (cellBounds.Height - height) / 2,
+                HoverCopyButtonWidth,
+                height);
+        }
+
+        grid.CellMouseMove += (_, e) =>
+        {
+            var isCopyCell = e.RowIndex >= 0
+                && e.ColumnIndex >= 0
+                && grid.Columns[e.ColumnIndex].DataPropertyName == dataPropertyName;
+            SetHoveredCell(isCopyCell ? e.RowIndex : -1, isCopyCell ? e.ColumnIndex : -1);
+        };
+        grid.CellMouseLeave += (_, e) =>
+        {
+            if (e.RowIndex == hoveredRow && e.ColumnIndex == hoveredColumn)
+                SetHoveredCell(-1, -1);
+        };
+        grid.MouseLeave += (_, _) => SetHoveredCell(-1, -1);
+        grid.Scroll += (_, _) => SetHoveredCell(-1, -1);
+        grid.DataBindingComplete += (_, _) => SetHoveredCell(-1, -1);
+        grid.CellPainting += (_, e) =>
+        {
+            if (e.RowIndex < 0
+                || e.ColumnIndex < 0
+                || e.RowIndex != hoveredRow
+                || e.ColumnIndex != hoveredColumn)
+                return;
+
+            if (e.Graphics is not { } graphics)
+                return;
+
+            e.Paint(e.CellBounds, DataGridViewPaintParts.All);
+            var buttonBounds = GetButtonBounds(e.CellBounds);
+            using var background = new SolidBrush(AdminTheme.SurfaceRaised);
+            graphics.FillRectangle(background, buttonBounds);
+            ControlPaint.DrawBorder(graphics, buttonBounds, AdminTheme.Border, ButtonBorderStyle.Solid);
+            TextRenderer.DrawText(
+                graphics,
+                "Copy",
+                grid.Font,
+                buttonBounds,
+                AdminTheme.Text,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+            e.Handled = true;
+        };
+        grid.CellMouseClick += async (_, e) =>
+        {
+            if (e.Button != MouseButtons.Left
+                || e.RowIndex < 0
+                || e.ColumnIndex < 0
+                || grid.Columns[e.ColumnIndex].DataPropertyName != dataPropertyName)
+                return;
+
+            var cellBounds = new Rectangle(
+                0,
+                0,
+                grid.Columns[e.ColumnIndex].Width,
+                grid.Rows[e.RowIndex].Height);
+            if (!GetButtonBounds(cellBounds).Contains(e.X, e.Y))
+                return;
+
+            var value = grid.Rows[e.RowIndex].Cells[e.ColumnIndex].Value?.ToString();
+            if (string.IsNullOrEmpty(value))
+                return;
+
+            var owner = grid.FindForm();
+            if (owner is null)
+                await copyAsync(grid, value, label);
+            else
+                await copyAsync(owner, value, label);
+        };
     }
 
     protected override async void OnShown(EventArgs e)
@@ -199,6 +308,7 @@ public sealed class AdminMainForm : Form
     private void AddReadersPage()
     {
         _readersGrid.CellClick += ToggleReaderActivityAsync;
+        EnableCopyOnHover(_readersGrid, nameof(ReaderResponse.CardNo), "Mã thẻ", CopyTextToClipboardAsync);
 
         var actions = new List<(string Title, Func<Task> Action)>
     {
@@ -256,7 +366,8 @@ public sealed class AdminMainForm : Form
             ("Cho mượn / quét barcode", CheckoutAsync),
             ("Nhận trả / quét barcode", ReturnAsync),
             ("Gia hạn phiếu chọn", RenewAsync));
-        AttachGridFilter(page, _loansGrid, "Độc giả, sách, trạng thái");
+        AttachGridFilter(page, _loansGrid, "Mã thẻ, độc giả, sách, trạng thái",
+            _loanReaderCardSuggestions);
         _tabs.TabPages.Add(page);
     }
 
@@ -396,7 +507,11 @@ public sealed class AdminMainForm : Form
         return page;
     }
 
-    private void AttachGridFilter(TabPage page, DataGridView grid, string placeholder)
+    private void AttachGridFilter(
+        TabPage page,
+        DataGridView grid,
+        string placeholder,
+        AutoCompleteStringCollection? suggestions = null)
     {
         var layout = page.Controls.OfType<TableLayoutPanel>().FirstOrDefault();
         if (layout?.GetControlFromPosition(0, 1) is not FlowLayoutPanel toolbar)
@@ -416,6 +531,12 @@ public sealed class AdminMainForm : Form
             PlaceholderText = placeholder,
             Margin = new Padding(0, 6, 6, 0)
         };
+        if (suggestions is not null)
+        {
+            search.AutoCompleteCustomSource = suggestions;
+            search.AutoCompleteMode = AutoCompleteMode.SuggestAppend;
+            search.AutoCompleteSource = AutoCompleteSource.CustomSource;
+        }
         AdminTheme.StyleTextBox(search);
 
         void ApplyFilter()
@@ -1064,6 +1185,15 @@ public sealed class AdminMainForm : Form
         ).ToList();
     }
 
+    private Task CopyTextToClipboardAsync(IWin32Window owner, string value, string label) =>
+        RunAsync(() =>
+        {
+            Clipboard.SetText(value);
+            MessageBox.Show(owner, $"{label} đã được sao chép vào clipboard.",
+                "Sao chép thành công", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return Task.CompletedTask;
+        });
+
     private async void ToggleReaderActivityAsync(object? sender, DataGridViewCellEventArgs e)
     {
         if (_isUpdatingReaderActivity
@@ -1116,8 +1246,21 @@ public sealed class AdminMainForm : Form
         await LoadReadersAsync();
     }
 
-    private async Task LoadLoansAsync() =>
-        _loansGrid.DataSource = (await _api.GetLoansAsync(null, CancellationToken.None)).ToList();
+    private async Task LoadLoansAsync()
+    {
+        var loans = (await _api.GetLoansAsync(null, CancellationToken.None)).ToList();
+        var cardNumbers = loans
+            .Select(loan => loan.ReaderCardNo)
+            .Where(cardNo => !string.IsNullOrWhiteSpace(cardNo))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(cardNo => cardNo, StringComparer.CurrentCultureIgnoreCase)
+            .ToArray();
+
+        _loanReaderCardSuggestions.Clear();
+        if (cardNumbers.Length > 0)
+            _loanReaderCardSuggestions.AddRange(cardNumbers);
+        _loansGrid.DataSource = loans;
+    }
 
     private async Task LoadFinesAsync() =>
         _finesGrid.DataSource = (await _api.GetFinesAsync(null, CancellationToken.None)).ToList();
@@ -1503,27 +1646,78 @@ public sealed class AdminMainForm : Form
         if (book is null)
             return;
         var copies = (await _api.GetCopiesAsync(book.Id, CancellationToken.None)).ToList();
-        using var form = new CopyManagementForm(book.Title, copies);
+        using var form = new CopyManagementForm(book.Title, copies, CopyTextToClipboardAsync);
         if (form.ShowDialog(this) != DialogResult.OK)
             return;
-        if (form.SelectedCopy is null)
+        var selectedCopies = form.SelectedCopies;
+        if (selectedCopies.Count == 0)
         {
-            MessageBox.Show(this, "Vui lòng chọn một bản sao trong danh sách.",
+            MessageBox.Show(this, "Vui lòng chọn ít nhất một bản sao trong danh sách.",
                 "Chưa chọn bản sao", MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
-        var values = Prompt("Trạng thái bản sao",
-            new PromptField("Barcode", form.SelectedCopy.Barcode, false),
-            new PromptField("Trạng thái", form.SelectedCopy.Status, false,
+
+        var selectedStatuses = selectedCopies
+            .Select(copy => copy.Status)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        var initialStatus = selectedStatuses.Length == 1 ? selectedStatuses[0] : "";
+        var values = Prompt($"Trạng thái cho {selectedCopies.Count} bản sao",
+            new PromptField("Trạng thái mới", initialStatus, false,
                 ["Available", "Maintenance", "Lost"]));
         if (values is null)
             return;
-        await _api.UpdateCopyStatusAsync(
-            form.SelectedCopy.Id,
-            new CopyStatusRequest(values[1]),
-            CancellationToken.None);
+
+        var newStatus = values[0];
+        if (newStatus is not ("Available" or "Maintenance" or "Lost"))
+        {
+            MessageBox.Show(this, "Vui lòng chọn trạng thái hợp lệ.",
+                "Trạng thái không hợp lệ", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+
+        var copiesToUpdate = selectedCopies
+            .Where(copy => !string.Equals(copy.Status, newStatus, StringComparison.OrdinalIgnoreCase))
+            .ToArray();
+        if (copiesToUpdate.Length == 0)
+        {
+            MessageBox.Show(this, "Các bản sao đã chọn đều đang ở trạng thái này.",
+                "Không có thay đổi", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        if (copiesToUpdate.Length > 1
+            && MessageBox.Show(this,
+                $"Đổi trạng thái của {copiesToUpdate.Length} bản sao đã chọn sang “{newStatus}”?",
+                "Xác nhận cập nhật hàng loạt",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning) != DialogResult.Yes)
+            return;
+
+        var updatedCount = 0;
+        try
+        {
+            foreach (var copy in copiesToUpdate)
+            {
+                await _api.UpdateCopyStatusAsync(
+                    copy.Id,
+                    new CopyStatusRequest(newStatus),
+                    CancellationToken.None);
+                updatedCount++;
+            }
+        }
+        catch (Exception exception) when (
+            exception is AdminApiClient.AdminApiException or HttpRequestException)
+        {
+            MessageBox.Show(this,
+                $"Đã cập nhật {updatedCount}/{copiesToUpdate.Length} bản sao trước khi gặp lỗi: {exception.Message}",
+                "Cập nhật chưa hoàn tất", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            await RunAsync(LoadBooksAsync);
+            return;
+        }
+
         await LoadBooksAsync();
-        MessageBox.Show(this, "Đã cập nhật trạng thái bản sao.", "Thành công",
+        MessageBox.Show(this, $"Đã cập nhật trạng thái cho {updatedCount} bản sao.", "Thành công",
             MessageBoxButtons.OK, MessageBoxIcon.Information);
     }
 
@@ -1554,44 +1748,105 @@ public sealed class AdminMainForm : Form
 
     private async Task CreateReaderAsync()
     {
-        var values = Prompt("Tạo thẻ độc giả",
-            new PromptField("Tên đăng nhập", "", false),
-            new PromptField("Mật khẩu ban đầu", "", true),
-            new PromptField("Email", "", false),
-            new PromptField("Họ tên", "", false),
-            new PromptField("Điện thoại", "", false),
-            new PromptField("Mã thẻ", "", false),
-            new PromptField("Giới hạn mượn", "5", IsNumeric: true, NumericMin: 1, NumericMax: 1000),
-            new PromptField("Thời hạn thẻ (tháng)", "48", IsNumeric: true, NumericMin: 1, NumericMax: 600));
-        if (values is null)
-            return;
-        if (string.IsNullOrWhiteSpace(values[0]) || string.IsNullOrWhiteSpace(values[1])
-            || string.IsNullOrWhiteSpace(values[3]) || string.IsNullOrWhiteSpace(values[5]))
+        var values = new[] { "", "", "", "", "", "", "5", "48" };
+        while (true)
         {
-            MessageBox.Show(this, "Vui lòng nhập Tên đăng nhập, Mật khẩu, Họ tên và Mã thẻ.",
-                "Thông tin chưa hợp lệ", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            var enteredValues = Prompt("Tạo thẻ độc giả",
+                [
+                    new PromptField("Tên đăng nhập", values[0]),
+                    new PromptField("Mật khẩu ban đầu", values[1], true),
+                    new PromptField("Email", values[2]),
+                    new PromptField("Họ tên", values[3]),
+                    new PromptField("Điện thoại", values[4]),
+                    new PromptField("Mã thẻ", values[5]),
+                    new PromptField("Giới hạn mượn", values[6], IsNumeric: true, NumericMin: 1, NumericMax: 100),
+                    new PromptField("Thời hạn thẻ (tháng)", values[7], IsNumeric: true, NumericMin: 1, NumericMax: 120)
+                ],
+                ValidateCreateReaderInput);
+            if (enteredValues is null)
+                return;
+
+            values = enteredValues;
+            var borrowLimit = short.Parse(values[6], NumberStyles.Integer, CultureInfo.InvariantCulture);
+            var validityMonths = int.Parse(values[7], NumberStyles.Integer, CultureInfo.InvariantCulture);
+            try
+            {
+                await _api.CreateReaderAsync(
+                    new CreateReaderRequest(values[0], values[1], values[2], values[3],
+                        NullIfBlank(values[4]), values[5], borrowLimit, validityMonths),
+                    CancellationToken.None);
+            }
+            catch (AdminApiClient.AdminApiException exception)
+            {
+                MessageBox.Show(this,
+                    $"Không thể thêm độc giả: {exception.Message}{Environment.NewLine}Thông tin đã nhập vẫn được giữ để bạn chỉnh sửa.",
+                    "Không thể tạo độc giả", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                continue;
+            }
+            catch (HttpRequestException exception)
+            {
+                if (MessageBox.Show(this,
+                        $"Không kết nối được API: {exception.Message}{Environment.NewLine}Bạn có muốn giữ thông tin và thử lại?",
+                        "Lỗi kết nối",
+                        MessageBoxButtons.YesNo,
+                        MessageBoxIcon.Warning) != DialogResult.Yes)
+                    return;
+                continue;
+            }
+
+            await RunAsync(LoadReadersAsync);
+            MessageBox.Show(this, $"Đã tạo thẻ độc giả cho '{values[3]}'.", "Thành công",
+                MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
-        if (!short.TryParse(values[6], out var borrowLimit) || borrowLimit <= 0)
+    }
+
+    private static string?[] ValidateCreateReaderInput(string[] values)
+    {
+        var errors = new string?[values.Length];
+        if (string.IsNullOrWhiteSpace(values[0]))
+            errors[0] = "Vui lòng nhập tên đăng nhập.";
+        else if (values[0].Length > 50)
+            errors[0] = "Tên đăng nhập tối đa 50 ký tự.";
+
+        if (string.IsNullOrWhiteSpace(values[1]))
+            errors[1] = "Vui lòng nhập mật khẩu.";
+        else if (values[1].Length is < 8 or > 256)
+            errors[1] = "Mật khẩu phải có từ 8 đến 256 ký tự.";
+
+        if (string.IsNullOrWhiteSpace(values[2]))
+            errors[2] = "Vui lòng nhập email.";
+        else if (values[2].Length > 100)
+            errors[2] = "Email tối đa 100 ký tự.";
+        else if (!new EmailAddressAttribute().IsValid(values[2]))
+            errors[2] = "Email không đúng định dạng.";
+
+        if (string.IsNullOrWhiteSpace(values[3]))
+            errors[3] = "Vui lòng nhập họ tên.";
+        else if (values[3].Length > 100)
+            errors[3] = "Họ tên tối đa 100 ký tự.";
+
+        if (!string.IsNullOrWhiteSpace(values[4]))
         {
-            MessageBox.Show(this, "Giới hạn mượn phải là số nguyên lớn hơn 0.",
-                "Thông tin chưa hợp lệ", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            return;
-        }
-        if (!TryParseInt(values[7], out var validityMonths) || validityMonths <= 0)
-        {
-            MessageBox.Show(this, "Thời hạn thẻ (tháng) phải là số nguyên lớn hơn 0.",
-                "Thông tin chưa hợp lệ", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            return;
+            if (values[4].Length > 20)
+                errors[4] = "Điện thoại tối đa 20 ký tự.";
+            else if (!new PhoneAttribute().IsValid(values[4]))
+                errors[4] = "Số điện thoại không đúng định dạng.";
         }
 
-        await _api.CreateReaderAsync(
-            new CreateReaderRequest(values[0], values[1], values[2], values[3],
-                NullIfBlank(values[4]), values[5], borrowLimit, validityMonths),
-            CancellationToken.None);
-        await LoadReadersAsync();
-        MessageBox.Show(this, $"Đã tạo thẻ độc giả cho '{values[3]}'.", "Thành công",
-            MessageBoxButtons.OK, MessageBoxIcon.Information);
+        if (string.IsNullOrWhiteSpace(values[5]))
+            errors[5] = "Vui lòng nhập mã thẻ.";
+        else if (values[5].Length > 20)
+            errors[5] = "Mã thẻ tối đa 20 ký tự.";
+
+        if (!short.TryParse(values[6], NumberStyles.Integer, CultureInfo.InvariantCulture, out var borrowLimit)
+            || borrowLimit is < 1 or > 100)
+            errors[6] = "Giới hạn mượn phải từ 1 đến 100.";
+
+        if (!TryParseInt(values[7], out var validityMonths) || validityMonths is < 1 or > 120)
+            errors[7] = "Thời hạn thẻ phải từ 1 đến 120 tháng.";
+
+        return errors;
     }
 
     private async Task UpdateReaderAsync()
@@ -1717,10 +1972,25 @@ public sealed class AdminMainForm : Form
 
     private async Task CheckoutAsync()
     {
+        var readers = await _api.GetReadersAsync(null, "Active", CancellationToken.None);
+        var cardNumbers = readers
+            .Where(reader => reader.IsActive && reader.CardStatus == "Active")
+            .Select(reader => reader.CardNo)
+            .Where(cardNo => !string.IsNullOrWhiteSpace(cardNo))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(cardNo => cardNo, StringComparer.CurrentCultureIgnoreCase)
+            .ToArray();
+        if (cardNumbers.Length == 0)
+        {
+            MessageBox.Show(this, "Không có độc giả đang hoạt động để lập phiếu mượn.",
+                "Không có độc giả", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
         var values = Prompt("Cho mượn sách",
-            ("Mã thẻ độc giả", "", false),
-            ("Barcode bản sách", "", false),
-            ("Mã đặt giữ (nếu có)", "", false));
+            new PromptField("Mã thẻ độc giả", "", false, cardNumbers),
+            new PromptField("Barcode bản sách", "", false),
+            new PromptField("Mã đặt giữ (nếu có)", "", false));
         if (values is null)
             return;
         if (string.IsNullOrWhiteSpace(values[0]) || string.IsNullOrWhiteSpace(values[1]))
@@ -2007,7 +2277,14 @@ public sealed class AdminMainForm : Form
                 column.HeaderText = header;
             column.SortMode = DataGridViewColumnSortMode.Automatic;
             column.MinimumWidth = 80;
-            if (column.DataPropertyName is "Description" or "Detail" or "ReviewNote")
+            if (column.DataPropertyName is nameof(ReaderResponse.CardNo) or nameof(BookCopyResponse.Barcode))
+            {
+                column.MinimumWidth = 180;
+                column.AutoSizeMode = DataGridViewAutoSizeColumnMode.AllCells;
+                column.DefaultCellStyle.Padding =
+                    new Padding(8, 2, HoverCopyButtonWidth + HoverCopyButtonRightMargin + 8, 2);
+            }
+            else if (column.DataPropertyName is "Description" or "Detail" or "ReviewNote")
                 column.FillWeight = 140;
             else if (column.DataPropertyName is "FullName" or "BookTitle" or "Title" or "Email")
                 column.FillWeight = 140;
@@ -2090,6 +2367,12 @@ public sealed class AdminMainForm : Form
     private static string[]? Prompt(
         string title,
         params PromptField[] fields)
+        => Prompt(title, fields, null);
+
+    private static string[]? Prompt(
+        string title,
+        PromptField[] fields,
+        Func<string[], string?[]>? validate)
     {
         using var dialog = new Form
         {
@@ -2099,7 +2382,8 @@ public sealed class AdminMainForm : Form
             MinimizeBox = false,
             MaximizeBox = false,
             ShowInTaskbar = false,
-            ClientSize = new Size(600, 96 + fields.Length * 44),
+            ClientSize = new Size(validate is null ? 600 : 720,
+                96 + fields.Length * (validate is null ? 44 : 64)),
             BackColor = CanvasColor,
             Font = new Font("Segoe UI", 9.5F)
         };
@@ -2109,14 +2393,16 @@ public sealed class AdminMainForm : Form
             Dock = DockStyle.Fill,
             Padding = new Padding(20),
             ColumnCount = 2,
-            RowCount = fields.Length + 1,
+            RowCount = fields.Length * (validate is null ? 1 : 2) + 1,
             BackColor = CanvasColor
         };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 205));
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         var inputs = new List<Control>(fields.Length);
+        var validationLabels = new List<Label>(fields.Length);
         for (var index = 0; index < fields.Length; index++)
         {
+            var row = index * (validate is null ? 1 : 2);
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 44));
             layout.Controls.Add(new Label
             {
@@ -2124,7 +2410,7 @@ public sealed class AdminMainForm : Form
                 AutoSize = true,
                 Anchor = AnchorStyles.Left,
                 ForeColor = TextColor
-            }, 0, index);
+            }, 0, row);
 
             Control input;
             if (fields[index].IsNumeric)
@@ -2150,6 +2436,9 @@ public sealed class AdminMainForm : Form
                     Dock = DockStyle.Fill,
                     FlatStyle = FlatStyle.Flat,
                     DropDownStyle = ComboBoxStyle.DropDown,
+                    AutoCompleteMode = AutoCompleteMode.SuggestAppend,
+                    AutoCompleteSource = AutoCompleteSource.ListItems,
+                    MaxDropDownItems = 12,
                     BackColor = AdminTheme.SurfaceRaised,
                     ForeColor = TextColor,
                     Font = new Font("Segoe UI", 10F)
@@ -2171,7 +2460,19 @@ public sealed class AdminMainForm : Form
             }
 
             inputs.Add(input);
-            layout.Controls.Add(input, 1, index);
+            layout.Controls.Add(input, 1, row);
+            if (validate is not null)
+            {
+                var errorLabel = new Label
+                {
+                    AutoSize = true,
+                    ForeColor = AdminTheme.Danger,
+                    Margin = new Padding(3, 0, 3, 0)
+                };
+                validationLabels.Add(errorLabel);
+                layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 20));
+                layout.Controls.Add(errorLabel, 1, row + 1);
+            }
         }
 
         var buttons = new FlowLayoutPanel
@@ -2181,23 +2482,52 @@ public sealed class AdminMainForm : Form
             Padding = new Padding(0, 5, 0, 0)
         };
         var ok = CreateActionButton("Lưu");
-        ok.DialogResult = DialogResult.OK;
+        ok.DialogResult = validate is null ? DialogResult.OK : DialogResult.None;
         var cancel = CreateActionButton("Hủy");
         cancel.DialogResult = DialogResult.Cancel;
         buttons.Controls.Add(ok);
         buttons.Controls.Add(cancel);
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 44));
-        layout.Controls.Add(buttons, 0, fields.Length);
+        var buttonRow = fields.Length * (validate is null ? 1 : 2);
+        layout.Controls.Add(buttons, 0, buttonRow);
         layout.SetColumnSpan(buttons, 2);
         dialog.Controls.Add(layout);
         dialog.AcceptButton = ok;
         dialog.CancelButton = cancel;
 
-        return dialog.ShowDialog() == DialogResult.OK
-            ? inputs.Select((input, index) =>
+        string[] ReadValues() =>
+            inputs.Select((input, index) =>
                 input is NumericUpDown numeric
                     ? numeric.Value.ToString(CultureInfo.InvariantCulture)
-                    : fields[index].IsPassword ? input.Text : input.Text.Trim()).ToArray()
+                    : fields[index].IsPassword ? input.Text : input.Text.Trim()).ToArray();
+
+        if (validate is not null)
+        {
+            ok.Click += (_, _) =>
+            {
+                var errors = validate(ReadValues());
+                var firstInvalidIndex = -1;
+                for (var index = 0; index < fields.Length; index++)
+                {
+                    var error = errors.ElementAtOrDefault(index);
+                    validationLabels[index].Text = error ?? "";
+                    if (firstInvalidIndex < 0 && !string.IsNullOrEmpty(error))
+                        firstInvalidIndex = index;
+                }
+
+                if (firstInvalidIndex >= 0)
+                {
+                    inputs[firstInvalidIndex].Focus();
+                    return;
+                }
+
+                dialog.DialogResult = DialogResult.OK;
+                dialog.Close();
+            };
+        }
+
+        return dialog.ShowDialog() == DialogResult.OK
+            ? ReadValues()
             : null;
     }
 
@@ -2228,17 +2558,23 @@ public sealed class AdminMainForm : Form
     private sealed class CopyManagementForm : Form
     {
         private readonly DataGridView _grid = CreateGrid();
-        public BookCopyResponse? SelectedCopy => Selected<BookCopyResponse>(_grid);
+        public IReadOnlyList<BookCopyResponse> SelectedCopies => _grid.SelectedRows
+            .Cast<DataGridViewRow>()
+            .Select(row => row.DataBoundItem)
+            .OfType<BookCopyResponse>()
+            .ToArray();
 
-        private static T? Selected<T>(DataGridView grid) where T : class =>
-            grid.CurrentRow?.DataBoundItem as T;
-
-        public CopyManagementForm(string bookTitle, IReadOnlyList<BookCopyResponse> copies)
+        public CopyManagementForm(
+            string bookTitle,
+            IReadOnlyList<BookCopyResponse> copies,
+            Func<IWin32Window, string, string, Task> copyAsync)
         {
             AdminTheme.StyleForm(this);
             Text = $"Bản sao - {bookTitle}";
             StartPosition = FormStartPosition.CenterParent;
             Size = new Size(700, 500);
+            _grid.MultiSelect = true;
+            EnableCopyOnHover(_grid, nameof(BookCopyResponse.Barcode), "Barcode", copyAsync);
             _grid.Dock = DockStyle.Fill;
             _grid.DataSource = copies.ToList();
             var buttons = new FlowLayoutPanel
@@ -2249,10 +2585,18 @@ public sealed class AdminMainForm : Form
                 BackColor = CanvasColor,
                 Padding = new Padding(8, 5, 8, 4)
             };
-            var choose = CreateActionButton("Chọn bản sao");
+            var choose = CreateActionButton("Cập nhật đã chọn");
             choose.DialogResult = DialogResult.OK;
             var close = CreateActionButton("Đóng");
             close.DialogResult = DialogResult.Cancel;
+            var hint = new Label
+            {
+                Text = "Giữ Ctrl/Shift để chọn nhiều",
+                AutoSize = true,
+                ForeColor = MutedColor,
+                Margin = new Padding(8, 10, 8, 0)
+            };
+            buttons.Controls.Add(hint);
             buttons.Controls.Add(choose);
             buttons.Controls.Add(close);
             Controls.Add(_grid);
